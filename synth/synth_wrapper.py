@@ -3,9 +3,50 @@ from synth.incr_nfa_dfa import convert_to_dfa_plot
 # from synth.incr_nfa_dfa import plot_model
 from synth.incr_nfa_dfa import parse_args
 
+import json
+import os
 import numpy as np
 import time
 from termcolor import colored
+
+
+def save_dfa(processed_dfa, event_uniq, iter_num, out_dir="saved_dfas"):
+    os.makedirs(out_dir, exist_ok=True)
+    transitions_id = [[int(x[0]), int(x[1]), int(x[2])] for x in processed_dfa]
+    transitions_labeled = [
+        [int(x[0]), str(event_uniq[int(x[1]) - 1]), int(x[2])]
+        for x in processed_dfa
+    ]
+    states = sorted(set([t[0] for t in transitions_id] + [t[2] for t in transitions_id]))
+    payload = {
+        "iter_num": int(iter_num),
+        "states": states,
+        "events": {str(i + 1): str(ev) for i, ev in enumerate(event_uniq)},
+        "transitions_id": transitions_id,
+        "transitions_labeled": transitions_labeled,
+    }
+
+    edge_labels = {}
+    for src, ev, dst in transitions_labeled:
+        edge_labels.setdefault((src, dst), []).append(ev)
+
+    dot_lines = [
+        "digraph DFA {",
+        "  rankdir=LR;",
+        "  node [shape=circle];",
+        "  0 [shape=doublecircle];",
+    ]
+    for (src, dst), labels in sorted(edge_labels.items()):
+        lbl = ", ".join(labels)
+        dot_lines.append(f'  {src} -> {dst} [label="{lbl}"];')
+    dot_lines.append("}")
+    dot_str = "\n".join(dot_lines) + "\n"
+
+    for stem in (f"dfa_iter_{int(iter_num):04d}", "latest_dfa"):
+        with open(os.path.join(out_dir, f"{stem}.json"), "w", encoding="utf-8") as f:
+            json.dump(payload, f, indent=2)
+        with open(os.path.join(out_dir, f"{stem}.dot"), "w", encoding="utf-8") as f:
+            f.write(dot_str)
 
 
 def replace_states_dfa(dfa_model, replace_states):
@@ -141,6 +182,7 @@ def dfa_update(trace, num_states, dfa_model, nfa_model, model_gen, var, input_di
     # plot_model(dfa_model, input_dict, num_states, hyperparams, False, iter_num)
 
     processed_dfa = process_dfa(dfa_model)
+    save_dfa(processed_dfa, input_dict['event_uniq'], iter_num)
     # plot_model(processed_dfa, input_dict, num_states, hyperparams, False, iter_num)
 
     return num_states, processed_dfa, dfa_model, nfa_model, model_gen, var, input_dict

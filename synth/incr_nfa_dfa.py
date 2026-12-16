@@ -24,6 +24,11 @@ from termcolor import colored
 
 import argparse
 import copy
+import subprocess
+
+def run_cbmc(c_file, out_file):
+    with open(out_file, "w") as out_f:
+        subprocess.run(["cbmc", c_file, "--no-standard-checks", "--trace", "--json-ui"], stdout=out_f, check=False)
 
 def text_preprocess(start_index,hyperparams,var,len_done=-1):
     if start_index != -1:
@@ -209,6 +214,7 @@ def get_model(input_dict,init_model):
     out_cbmc = json.load(f)
     f.close()
 
+    result = []
     key = 'result'
     for x in out_cbmc:
         if key in x:
@@ -218,9 +224,10 @@ def get_model(input_dict,init_model):
     
     for x in result:
         if key in x:
-            if x[key] == "FAILURE":
+            if x[key] == "FAILURE" and 'assertion' in x.get('property', ''):
                 failed_out = x
                 found = 1
+                break
 
     if not found:
         return(0,[])
@@ -719,7 +726,7 @@ def make_model(full_events, model, var, hyperparams, num_states, input_dict, sta
 
             gen_c_model(input_dict,ce_global,num_states,start_index,init_model,var)
             print("Running CBMC...............")
-            os.system("cbmc " + C_gen_model + " --trace --json-ui > " + C_gen_model_output)
+            run_cbmc(C_gen_model, C_gen_model_output)
 
             (found_model,temp_model) = get_model(input_dict,init_model)
 
@@ -782,7 +789,7 @@ def make_model(full_events, model, var, hyperparams, num_states, input_dict, sta
 
                 gen_c_model(input_dict_store,ce_global,num_states,start_index,init_model,var)
                 print("Running CBMC...............")
-                os.system("cbmc " + C_gen_model + " --trace --json-ui > " + C_gen_model_output)
+                run_cbmc(C_gen_model, C_gen_model_output)
 
                 (found_model,temp_model) = get_model(input_dict_store,init_model)
 
@@ -860,7 +867,7 @@ def convert_to_dfa_plot(full_events, model_gen, input_dict, num_states, hyperpar
 
                 gen_c_model(input_dict_store,ce_global,num_states,start_index,init_model,var)
                 print("Running CBMC...............")
-                os.system("cbmc " + C_gen_model + " --trace --json-ui > " + C_gen_model_output)
+                run_cbmc(C_gen_model, C_gen_model_output)
 
                 (found_model,temp_model) = get_model(input_dict_store,init_model)
 

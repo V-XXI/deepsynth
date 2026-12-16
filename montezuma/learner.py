@@ -7,6 +7,8 @@ from montezuma.config import (BATCH_SIZE, CLIP_REWARD, DISCOUNT_FACTOR, ENV_NAME
                               UPDATE_FREQ, USE_PER, WRITE_TENSORBOARD, MU)
 
 import numpy as np
+if not hasattr(np, 'bool8'):
+    np.bool8 = np.bool_
 import cv2
 import dill
 
@@ -18,6 +20,8 @@ import time
 import gym
 
 import tensorflow as tf
+for _gpu in tf.config.list_physical_devices('GPU'):
+    tf.config.experimental.set_memory_growth(_gpu, True)
 from tensorflow.keras.initializers import VarianceScaling
 from tensorflow.keras.layers import (Add, Conv2D, Dense, Flatten, Input,
                                      Lambda, Subtract)
@@ -93,7 +97,7 @@ class GameWrapper:
     """Wrapper for the environment provided by Gym"""
 
     def __init__(self, env_name, no_op_steps=10, history_length=4):
-        self.env = gym.make(env_name)
+        self.env = gym.make(env_name, disable_env_checker=True)
         self.no_op_steps = no_op_steps
         self.history_length = 4
 
@@ -106,7 +110,8 @@ class GameWrapper:
             evaluation: Set to True when the agent is being evaluated. Takes a random number of no-op steps if True.
         """
 
-        self.frame = self.env.reset()
+        reset_out = self.env.reset()
+        self.frame = reset_out[0] if isinstance(reset_out, tuple) else reset_out
         self.last_lives = 0
 
         # If evaluating, take a random number of no-op steps.
@@ -131,14 +136,20 @@ class GameWrapper:
             new_frame: The raw new frame as a result of that action
             If render_mode is set to 'rgb_array' this also returns the rendered rgb_array
         """
-        new_frame, reward, terminal, info = self.env.step(action)
+        step_out = self.env.step(action)
+        if len(step_out) == 5:
+            new_frame, reward, terminated, truncated, info = step_out
+            terminal = terminated or truncated
+        else:
+            new_frame, reward, terminal, info = step_out
         raw_frame = new_frame.copy()
 
-        if info['ale.lives'] < self.last_lives:
+        lives = info.get('ale.lives', info.get('lives', self.last_lives))
+        if lives < self.last_lives:
             life_lost = True
         else:
             life_lost = terminal
-        self.last_lives = info['ale.lives']
+        self.last_lives = lives
 
         processed_frame = process_frame(new_frame)
         self.state = np.append(self.state[:, :, 1:], processed_frame, axis=2)
@@ -168,9 +179,9 @@ class ReplayBuffer:
 
         self.actions = np.empty(self.size, dtype=np.int32)
         self.rewards = np.empty(self.size, dtype=np.float32)
-        self.dfa_states = np.empty(self.size, dtype=np.int)
+        self.dfa_states = np.empty(self.size, dtype=int)
         self.frames = np.empty((self.size, self.input_shape[0], self.input_shape[1]), dtype=np.uint8)
-        self.terminal_flags = np.empty(self.size, dtype=np.bool)
+        self.terminal_flags = np.empty(self.size, dtype=bool)
         self.priorities = np.zeros(self.size, dtype=np.float32)
 
         self.use_per = use_per
@@ -217,8 +228,16 @@ class ReplayBuffer:
 
         # Get sampling probabilities from priority list
         if self.use_per:
-            scaled_priorities = self.priorities[self.history_length:self.count - 1] ** priority_scale
-            sample_probabilities = scaled_priorities / sum(scaled_priorities)
+            scaled_priorities = self.priorities[self.history_length:self.count - 1].astype(np.float64) ** priority_scale
+            scaled_priorities = np.nan_to_num(scaled_priorities, nan=0.0, posinf=0.0, neginf=0.0)
+            total_priority = scaled_priorities.sum()
+            if total_priority > 0:
+                sample_probabilities = scaled_priorities / total_priority
+                sample_probabilities /= sample_probabilities.sum()
+            else:
+                sample_probabilities = np.full(len(scaled_priorities), 1.0 / len(scaled_priorities), dtype=np.float64)
+            cdf = np.cumsum(sample_probabilities)
+            cdf[-1] = 1.0
 
         # Get a list of valid indices
         indices = []
@@ -226,7 +245,7 @@ class ReplayBuffer:
             while True:
                 # Get a random number from history_length to maximum frame written with probabilities based on priority weights
                 if self.use_per:
-                    index = np.random.choice(np.arange(self.history_length, self.count - 1), p=sample_probabilities)
+                    index = self.history_length + min(int(np.searchsorted(cdf, np.random.random(), side='right')), len(cdf) - 1)
                 else:
                     index = random.randint(self.history_length, self.count - 1)
 
@@ -253,7 +272,7 @@ class ReplayBuffer:
         if self.use_per:
             # Get importance weights from probabilities calculated earlier
             importance = 1 / self.count * 1 / sample_probabilities[[index - 4 for index in indices]]
-            importance = importance / importance.max()
+            importance = (importance / importance.max()).astype(np.float32)
 
             return (states, self.actions[indices], self.rewards[indices], new_states,
                     self.terminal_flags[indices]), importance, indices, dfa_states_attached
@@ -268,7 +287,9 @@ class ReplayBuffer:
             errors: For each index, the error between the target Q-vals and the predicted Q-vals
         """
         for i, e in zip(indices, errors):
-            self.priorities[i] = abs(e) + offset
+            val = float(abs(e)) + offset
+            if np.isfinite(val):
+                self.priorities[i] = val
 
     def save(self, folder_name):
         """Save the replay buffer to a folder"""
@@ -457,7 +478,7 @@ class Agent(object):
         # Find current agent number in the dict
         current_agent = list(agents_dictionary.keys())[list(agents_dictionary.values()).index(self)]
 
-        if np.all(dfa_states_attached == current_agent * np.ones(shape=(1, self.history_length), dtype=np.int)):
+        if np.all(dfa_states_attached == current_agent * np.ones(shape=(1, self.history_length), dtype=int)):
             # Main DQN estimates best action in new states
             arg_q_max = self.DQN.predict(new_states).argmax(axis=1)
             # Target DQN estimates q-vals for new states
@@ -494,8 +515,7 @@ class Agent(object):
         with tf.GradientTape() as tape:
             q_values = self.DQN(states)
 
-            one_hot_actions = tf.keras.utils.to_categorical(actions, self.n_actions,
-                                                            dtype=np.float32)
+            one_hot_actions = tf.keras.utils.to_categorical(actions, self.n_actions).astype(np.float32)
             Q = tf.reduce_sum(tf.multiply(q_values, one_hot_actions), axis=1)
 
             error = Q - target_q
